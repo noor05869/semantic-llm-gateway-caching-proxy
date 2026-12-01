@@ -21,9 +21,9 @@ from typing import Any, AsyncGenerator, Dict, List, Literal, Optional
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 # Ensure UTF-8 output on Windows
@@ -39,6 +39,7 @@ from cache_engine import SemanticCacheEngine
 from cache_store import SemanticCacheStore
 from router import ComplexityRouter, MODEL_CATALOG, DEFAULT_TIER_1_MODEL, DEFAULT_TIER_2_MODEL
 from providers import GeminiProvider, LLMResponse
+from telemetry import TelemetryCollector
 
 # =====================================================================
 # Pydantic Schemas (OpenAI v1 Chat Completions Spec)
@@ -85,11 +86,12 @@ class ChatCompletionResponse(BaseModel):
 cache_store: Optional[SemanticCacheStore] = None
 router: Optional[ComplexityRouter] = None
 provider: Optional[GeminiProvider] = None
+telemetry: Optional[TelemetryCollector] = None
 
 
 def init_gateway_state(threshold: Optional[float] = None) -> None:
     """Initialize or reset gateway components."""
-    global cache_store, router, provider
+    global cache_store, router, provider, telemetry
     if threshold is None:
         threshold = float(os.getenv("SEMANTIC_CACHE_THRESHOLD", "0.88"))
     ttl = int(os.getenv("CACHE_TTL_SECONDS", "86400"))
@@ -108,6 +110,7 @@ def init_gateway_state(threshold: Optional[float] = None) -> None:
     )
     router = ComplexityRouter()
     provider = GeminiProvider()
+    telemetry = TelemetryCollector()
 
 
 # Initialize state at module load
@@ -172,6 +175,38 @@ def list_models():
             for model_id in MODEL_CATALOG.keys()
         ],
     }
+
+
+@app.get("/metrics")
+def get_metrics(
+    request: Request,
+    format: Optional[str] = Query(default=None, description="Set 'prometheus' for Prometheus text format"),
+    recent_limit: int = Query(default=20, ge=1, le=200),
+):
+    """
+    Real-time telemetry, tokenomics, and latency metrics.
+    Returns JSON by default, or Prometheus exposition text when format=prometheus.
+    """
+    if telemetry is None:
+        raise HTTPException(status_code=503, detail="Telemetry not initialized.")
+
+    accept_header = request.headers.get("accept", "")
+    if format == "prometheus" or "text/plain" in accept_header:
+        return PlainTextResponse(telemetry.to_prometheus(), media_type="text/plain; version=0.0.4")
+
+    summary = telemetry.get_summary(recent_limit=recent_limit)
+    summary["storage_backend"] = cache_store.active_backend if cache_store is not None else "uninitialized"
+    summary["cached_entries_count"] = len(cache_store) if cache_store is not None else 0
+    summary["semantic_threshold"] = cache_store.threshold if cache_store is not None else 0.88
+    return summary
+
+
+@app.post("/metrics/reset")
+def reset_metrics():
+    """Reset telemetry counters (useful for benchmarks and demos)."""
+    if telemetry is not None:
+        telemetry.reset()
+    return {"status": "reset"}
 
 
 async def generate_sse_stream(
@@ -250,6 +285,21 @@ async def chat_completions(req: ChatCompletionRequest, response: Response):
         response.headers["X-Savings-USD"] = f"{entry.cost_usd:.6f}"
         response.headers["X-Failover"] = "false"
 
+        if telemetry is not None:
+            telemetry.record(
+                prompt=user_prompt,
+                cache_status="HIT",
+                lookup_type=cache_result.lookup_type,
+                similarity_score=cache_result.similarity_score,
+                model_used=entry.model_used,
+                prompt_tokens=entry.prompt_tokens,
+                completion_tokens=entry.completion_tokens,
+                latency_ms=total_latency,
+                cost_usd=0.0,
+                savings_usd=entry.cost_usd,
+                is_failover=False,
+            )
+
         if req.stream:
             return StreamingResponse(
                 generate_sse_stream(entry.response_text, entry.model_used, completion_id),
@@ -318,6 +368,21 @@ async def chat_completions(req: ChatCompletionRequest, response: Response):
     response.headers["X-Cost-USD"] = f"{cost_data['actual_cost_usd']:.6f}"
     response.headers["X-Savings-USD"] = f"{cost_data['dollars_saved']:.6f}"
     response.headers["X-Failover"] = "true" if llm_resp.is_failover else "false"
+
+    if telemetry is not None:
+        telemetry.record(
+            prompt=user_prompt,
+            cache_status="MISS",
+            lookup_type="MISS",
+            similarity_score=cache_result.similarity_score,
+            model_used=llm_resp.model_used,
+            prompt_tokens=llm_resp.prompt_tokens,
+            completion_tokens=llm_resp.completion_tokens,
+            latency_ms=total_latency,
+            cost_usd=cost_data["actual_cost_usd"],
+            savings_usd=cost_data["dollars_saved"],
+            is_failover=llm_resp.is_failover,
+        )
 
     if req.stream:
         return StreamingResponse(
@@ -418,6 +483,22 @@ if __name__ == "__main__":
         assert lines[-1] == "data: [DONE]"
         print("✅ Streaming Response Verified!")
 
+        # Test 5: Real-Time Telemetry & Metrics Endpoint
+        print("\n--- Test 5: Telemetry & Tokenomics (/metrics) ---")
+        metrics_json = client.get("/metrics").json()
+        print(f"Total Requests:   {metrics_json['requests']['total']}")
+        print(f"Cache Hit Ratio:  {metrics_json['requests']['cache_hit_ratio_pct']}%")
+        print(f"Tokens Saved:     {metrics_json['tokenomics']['total_tokens_saved']}")
+        print(f"Dollars Saved:    ${metrics_json['tokenomics']['total_savings_usd']:.6f}")
+        print(f"Latency p50/p95:  {metrics_json['latency_ms']['overall']['p50']}ms / {metrics_json['latency_ms']['overall']['p95']}ms")
+        assert metrics_json["requests"]["total"] == 3
+        assert metrics_json["requests"]["cache_hits"] == 2
+
+        prom_resp = client.get("/metrics?format=prometheus")
+        assert prom_resp.status_code == 200
+        assert "gateway_cache_hit_ratio" in prom_resp.text
+        print("✅ JSON & Prometheus Telemetry Verified!")
+
     print("\n" + "=" * 65)
-    print("🎯 Step 5 Verification Complete: Full OpenAI-Compatible Proxy Operational!")
+    print("🎯 Step 5 & 6 Verification Complete: Proxy + Telemetry Operational!")
     print("=" * 65)
